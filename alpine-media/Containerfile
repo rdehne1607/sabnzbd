@@ -7,6 +7,7 @@ WORKDIR /app
 COPY app/ ./
 LABEL org.opencontainers.image.source="https://github.com/rdehne1607/sabnzbd" \
       org.opencontainers.image.title="sabnzbd Alpine with native S3 and OAuth"
+RUN apk add --no-cache par2cmdline
 USER 1000:1000
 EXPOSE 8080
 ENTRYPOINT ["/app/venv/bin/python", "sabnzbd/SABnzbd.py", "-s", "0.0.0.0:8080", "-b", "0", "-f", "/config/sabnzbd.ini"]
