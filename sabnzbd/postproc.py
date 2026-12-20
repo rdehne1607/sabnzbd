@@ -693,7 +693,7 @@ def process_job(nzo: NzbObject) -> bool:
         # Publish only this job's output, even for shared category folders.
         from sabnzbd import media_store
         if all_ok and media_store.enabled() and not re_add:
-            workdir_complete = media_store.publish(cfg.complete_dir.get_path(), workdir_complete, newfiles)
+            workdir_complete = media_store.publish(cfg.complete_dir.get_path(), workdir_complete, newfiles, nzo.cat)
 
         # See if we need to start an alternative or remove the duplicates
         sabnzbd.NzbQueue.handle_duplicate_alternatives(nzo, all_ok)

@@ -1,6 +1,9 @@
 """Explicit boto3 operations for application media paths."""
 import builtins
 import io
+import json
+import secrets
+import re
 import os
 import stat as modes
 import tempfile
@@ -16,6 +19,56 @@ _bucket = media_native.active.get("Bucket")
 _prefix = media_native.active.get("Prefix", "") + "/"
 _writers = weakref.WeakSet()
 _block = 16 << 20
+
+
+_libraries = {}
+if os.getenv("MEDIA_LIBRARIES"):
+    with builtins.open(os.environ["MEDIA_LIBRARIES"]) as config:
+        for tag, settings in json.load(config).items():
+            if not re.fullmatch("[a-z][a-z0-9-]*", tag) or settings["Prefix"] != "refs" or settings["Mode"] != media_native.active["Mode"]:
+                raise ValueError("Invalid library configuration")
+            api = media_native._client(settings)
+            media_native._test(api, settings)
+            _libraries[tag] = (api, settings["Bucket"])
+    if not _libraries or _prefix != "refs/":
+        raise ValueError("Invalid library settings")
+
+
+def _tag(key):
+    return key.split("/")[1]
+
+
+def _store(key):
+    if not _libraries:
+        return _s3, _bucket
+    if _tag(key) not in _libraries:
+        raise ValueError("Unknown library category")
+    return _libraries[_tag(key)]
+
+
+def _resolve(key):
+    if not _libraries:
+        return key, None
+    api, bucket = _store(key)
+    try:
+        ref = api.get_object(Bucket=bucket, Key=key, Range="bytes=0-64")
+    except api.exceptions.ClientError as exc:
+        if exc.response["ResponseMetadata"]["HTTPStatusCode"] == 404:
+            return None, None
+        raise
+    with closing(ref["Body"]) as body:
+        identity = body.read(65).decode("ascii")
+    if not re.fullmatch("[0-9a-f]{64}", identity):
+        raise ValueError("Malformed object reference")
+    return f"objects/{_tag(key)}/{identity}", ref["ETag"]
+
+
+def _link(key, payload, expected):
+    if _tag(key) != _tag(payload):
+        raise ValueError("Cross-library rename")
+    api, bucket = _store(key)
+    guard = {"IfMatch": expected} if expected else {"IfNoneMatch": "*"}
+    return api.put_object(Bucket=bucket, Key=key, Body=payload.split("/")[2].encode("ascii"), **guard)["ETag"]
 
 
 def flush():
@@ -43,6 +96,7 @@ def _writable():
 
 
 def _head(key):
+    _s3, _bucket = _store(key)
     try:
         return _s3.head_object(Bucket=_bucket, Key=key)
     except _s3.exceptions.ClientError as exc:
@@ -54,11 +108,17 @@ def stat(path, **kwargs):
     if not owns(path):
         return os.stat(path, **kwargs)
     key = _key(path)
-    item = None if key == _prefix else _head(key)
+    virtual = key == _prefix or (_libraries and key[len(_prefix):] in _libraries)
+    if not virtual:
+        _s3, _bucket = _store(key)
+    payload = None if virtual else _resolve(key)[0]
+    item = _head(payload) if payload else None
+    if payload and _libraries and not item:
+        raise OSError("Dangling library reference")
     if item:
         mode, size, modified = modes.S_IFREG | 0o600, item["ContentLength"], item["LastModified"].timestamp()
     else:
-        if key != _prefix and not _s3.list_objects_v2(Bucket=_bucket, Prefix=key + "/", MaxKeys=1).get("Contents"):
+        if not virtual and not _s3.list_objects_v2(Bucket=_bucket, Prefix=key + "/", MaxKeys=1).get("Contents"):
             raise FileNotFoundError(path)
         mode, size, modified = modes.S_IFDIR | 0o700, 0, 0
     if media_native.active["Mode"] == "primary-ro":
@@ -96,12 +156,14 @@ def makedirs(path, mode=0o777, exist_ok=False):
             return
         raise FileExistsError(path)
     _writable()
+    _s3, _bucket = _store(_key(path))
     _s3.put_object(Bucket=_bucket, Key=_key(path) + "/", Body=b"")
 
 
 def remove(path):
     if owns(path):
         _writable()
+        _s3, _bucket = _store(_key(path))
         _s3.delete_object(Bucket=_bucket, Key=_key(path))
     else:
         os.remove(path)
@@ -119,7 +181,15 @@ def rename(source, target):
     if os.fspath(source) == os.fspath(target):
         return
     if owns(source) and owns(target):
-        _s3.copy({"Bucket": _bucket, "Key": _key(source)}, _bucket, _key(target))
+        if _libraries:
+            payload, expected = _resolve(_key(source))
+            if not payload or not _head(payload):
+                raise FileNotFoundError(source)
+            _link(_key(target), payload, _resolve(_key(target))[1])
+            if _resolve(_key(source))[1] != expected:
+                raise OSError("Source changed during rename")
+        else:
+            _s3.copy({"Bucket": _bucket, "Key": _key(source)}, _bucket, _key(target))
     else:
         import shutil
         with open(source, "rb") as src, open(target, "wb") as dst:
@@ -147,6 +217,11 @@ class Entry:
 
 def _entries(path):
     prefix = _key(path).rstrip("/") + "/"
+    if _libraries and prefix == _prefix:
+        for name in _libraries:
+            yield Entry(path, name, True)
+        return
+    _s3, _bucket = _store(prefix)
     for page in _s3.get_paginator("list_objects_v2").paginate(Bucket=_bucket, Prefix=prefix, Delimiter="/"):
         for field, key in (("CommonPrefixes", "Prefix"), ("Contents", "Key")):
             for item in page.get(field, []):
@@ -166,7 +241,9 @@ def listdir(path):
 class ObjectFile(io.RawIOBase):
     def __init__(self, path, mode):
         self.name, self.mode = str(path), mode
-        self.key = _key(path)
+        self.reference = _key(path)
+        self.api, self.bucket = _store(self.reference)
+        self.key, self.revision = _resolve(self.reference)
         self.lock = threading.RLock()
         self.modified = False
         self.pending = {}
@@ -175,7 +252,7 @@ class ObjectFile(io.RawIOBase):
         self.dirty = False
         if self.writable():
             _writable()
-        meta = _head(self.key)
+        meta = _head(self.key) if self.key else None
         if not meta and mode[0] == "r":
             raise FileNotFoundError(path)
         if meta and mode[0] == "x":
@@ -209,11 +286,11 @@ class ObjectFile(io.RawIOBase):
         if not self.dirty:
             return
         import secrets
-        key = _prefix + ".media-pending/" + secrets.token_hex(24)
+        key = (f"pending/{_tag(self.reference)}/" if _libraries else _prefix + ".media-pending/") + secrets.token_hex(24)
         size = min(_block, self.length - self.start)
-        _s3.put_object(Bucket=_bucket, Key=key, Body=bytes(self.buffer[:size]))
+        self.api.put_object(Bucket=self.bucket, Key=key, Body=bytes(self.buffer[:size]))
         if self.start in self.pending:
-            _s3.delete_object(Bucket=_bucket, Key=self.pending[self.start][0])
+            self.api.delete_object(Bucket=self.bucket, Key=self.pending[self.start][0])
         self.pending[self.start] = key, size
         self.dirty = False
 
@@ -228,7 +305,7 @@ class ObjectFile(io.RawIOBase):
             buffer = bytearray(width)
             if size > 0:
                 guard = {"IfMatch": self.etag} if key == self.key else {}
-                data = _s3.get_object(Bucket=_bucket, Key=key, Range=f"bytes={offset}-{offset+size-1}", **guard)
+                data = self.api.get_object(Bucket=self.bucket, Key=key, Range=f"bytes={offset}-{offset+size-1}", **guard)
                 with closing(data["Body"]) as body:
                     part = body.read()
                 if len(part) != size:
@@ -271,7 +348,7 @@ class ObjectFile(io.RawIOBase):
         self.start = -1
         for start, (key, length) in list(self.pending.items()):
             if start >= size:
-                _s3.delete_object(Bucket=_bucket, Key=key)
+                self.api.delete_object(Bucket=self.bucket, Key=key)
                 del self.pending[start]
             else:
                 self.pending[start] = key, min(length, size - start)
@@ -279,13 +356,13 @@ class ObjectFile(io.RawIOBase):
         self.length, self.modified = size, True
         return size
 
-    def _multipart(self, guard):
+    def _multipart(self, guard, output):
         self._spill()
         stride = ((self.length - 1) // (_block * 10000) + 1) * _block
         if stride > 5 << 30:
             raise OSError("Object exceeds multipart capacity")
-        upload = _s3.create_multipart_upload(Bucket=_bucket, Key=self.key)
-        args = dict(Bucket=_bucket, Key=self.key, UploadId=upload["UploadId"])
+        upload = self.api.create_multipart_upload(Bucket=self.bucket, Key=output)
+        args = dict(Bucket=self.bucket, Key=output, UploadId=upload["UploadId"])
         parts = []
         try:
             for number, pos in enumerate(range(0, self.length, stride), 1):
@@ -294,7 +371,7 @@ class ObjectFile(io.RawIOBase):
                 if stride == _block and length >= size:
                     start = pos if key == self.key else 0
                     condition = {"CopySourceIfMatch": self.etag} if key == self.key else {}
-                    copied = _s3.upload_part_copy(**args, PartNumber=number, CopySource={"Bucket": _bucket, "Key": key},
+                    copied = self.api.upload_part_copy(**args, PartNumber=number, CopySource={"Bucket": self.bucket, "Key": key},
                                                   CopySourceRange=f"bytes={start}-{start+size-1}", **condition)
                     etag = copied["CopyPartResult"]["ETag"]
                 else:
@@ -306,11 +383,11 @@ class ObjectFile(io.RawIOBase):
                             body.write(self.buffer[offset:offset+n])
                             self.position += n
                         body.seek(0)
-                        etag = _s3.upload_part(**args, PartNumber=number, Body=body)["ETag"]
+                        etag = self.api.upload_part(**args, PartNumber=number, Body=body)["ETag"]
                 parts.append(dict(PartNumber=number, ETag=etag))
-            return _s3.complete_multipart_upload(**args, MultipartUpload={"Parts": parts}, **guard)
+            return self.api.complete_multipart_upload(**args, MultipartUpload={"Parts": parts}, **guard)
         except Exception:
-            _s3.abort_multipart_upload(**args)
+            self.api.abort_multipart_upload(**args)
             raise
 
     def flush(self):
@@ -318,19 +395,23 @@ class ObjectFile(io.RawIOBase):
             return
         with self.lock:
             saved = self.position
-            guard = {"IfMatch": self.etag} if self.etag else {"IfNoneMatch": "*"}
+            output = f"objects/{_tag(self.reference)}/{secrets.token_hex(32)}" if _libraries else self.key
+            guard = {"IfMatch": self.etag} if self.etag and not _libraries else {"IfNoneMatch": "*"}
             try:
                 if self.length > _block:
-                    response = self._multipart(guard)
+                    response = self._multipart(guard, output)
                 else:
                     self.position = 0
                     self._load()
-                    response = _s3.put_object(Bucket=_bucket, Key=self.key, Body=bytes(self.buffer[:self.length]), **guard)
+                    response = self.api.put_object(Bucket=self.bucket, Key=output, Body=bytes(self.buffer[:self.length]), **guard)
+                if _libraries:
+                    self.revision = _link(self.reference, output, self.revision)
+                self.key = output
                 self.etag = response["ETag"]
                 self.original = self.length
                 self.dirty = self.modified = False
                 for key, _ in self.pending.values():
-                    _s3.delete_object(Bucket=_bucket, Key=key)
+                    self.api.delete_object(Bucket=self.bucket, Key=key)
                 self.pending.clear()
             finally:
                 self.position = saved
@@ -353,13 +434,16 @@ def enabled():
     return bool(_root)
 
 
-def publish(cache, folder, paths):
+def publish(cache, folder, paths, category):
     """Publish verified outputs before removing any local temporary files."""
     import shutil
     from pathlib import Path
     base = Path(cache).resolve(strict=True)
     job = Path(folder).resolve(strict=True)
-    destination = Path(_root) / job.relative_to(base)
+    if _libraries and category not in _libraries:
+        raise ValueError("Unknown SABnzbd category")
+    root = Path(_root) / category / "downloads/sabnzbd" if _libraries else Path(_root)
+    destination = root / job.relative_to(base)
     outputs = set()
     for item in paths:
         path = Path(item)
@@ -376,7 +460,7 @@ def publish(cache, folder, paths):
     if not outputs:
         raise OSError("No completed files to publish")
     for source in sorted(outputs):
-        target = Path(_root) / source.relative_to(base)
+        target = root / source.relative_to(base)
         makedirs(target.parent, exist_ok=True)
         with source.open("rb") as src, open(target, "xb") as dst:
             shutil.copyfileobj(src, dst, 1 << 20)

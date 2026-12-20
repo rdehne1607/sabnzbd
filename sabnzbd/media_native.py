@@ -38,6 +38,8 @@ def _save(path, text):
 def _root(config):
     if not config.get("Mode"):
         return None
+    if os.getenv("MEDIA_LIBRARIES"):
+        return "/libraries"
     identity = "\n".join(config.get(k, "") for k in ("Endpoint", "Bucket", "Prefix"))
     return str(directory / ("store-" + hashlib.sha256(identity.encode()).hexdigest()[:24]) / "objects")
 
