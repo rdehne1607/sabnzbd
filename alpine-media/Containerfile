@@ -1,0 +1,12 @@
+FROM docker.io/library/alpine:3.23
+RUN apk add --no-cache ca-certificates tzdata 7zip python3 py3-boto3 py3-numpy py3-pillow py3-lxml py3-cryptography py3-psutil py3-orjson py3-brotli py3-cffi py3-requests py3-setuptools libstdc++ ffmpeg \
+ && mkdir -p /config /downloads /media && chown 1000:1000 /config /downloads /media
+ENV HOME=/config MEDIA_SETTINGS_DIR=/config/media-native
+ENV PYTHONDONTWRITEBYTECODE=1 PATH="/app/venv/bin:${PATH}"
+WORKDIR /app
+COPY app/ ./
+LABEL org.opencontainers.image.source="https://github.com/rdehne1607/sabnzbd" \
+      org.opencontainers.image.title="sabnzbd Alpine with native S3 and OAuth"
+USER 1000:1000
+EXPOSE 8080
+ENTRYPOINT ["/app/venv/bin/python", "sabnzbd/SABnzbd.py", "-s", "0.0.0.0:8080", "-b", "0", "-f", "/config/sabnzbd.ini"]

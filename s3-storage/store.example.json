@@ -1,0 +1,10 @@
+[
+  {
+    "uri": "s3://replace-with-your-bucket/usenet",
+    "mount": "/srv/media/usenet",
+    "cache": "/var/cache/media-s3/sabnzbd",
+    "region": "us-east-1",
+    "cacheGiB": 20,
+    "readOnly": false
+  }
+]

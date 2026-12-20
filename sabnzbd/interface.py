@@ -32,6 +32,7 @@ import ssl
 import functools
 import copy
 
+from sabnzbd import media_oauth, media_native
 import uvicorn
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
@@ -257,6 +258,9 @@ def check_apikey(request: Request) -> Optional[Response]:
     if not check_access(request, access_type=req_access, warn_user=True):
         return access_denied(request)
 
+    if getattr(request.state, "oauth_service", False):
+        return None
+
     # Skip for auth and version calls
     if mode in ("version", "auth"):
         return None
@@ -414,6 +418,10 @@ class SecurityMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             request = Request(scope, receive)
+            if self.check_api_key and request.headers.get("authorization"):
+                request.state.oauth_service = await run_in_threadpool(
+                    media_oauth.authorized, request.headers["authorization"]
+                )
             if response := self.denied_response(request):
                 return await response(scope, receive, send)
             # The page renders this token; a login-bypassed request with no cookie binds it
@@ -716,6 +724,45 @@ def get_access_info(request: Optional[Request] = None) -> list[str]:
 ##############################################################################
 
 
+# The native settings API requires a separate random administrator key in every POST.
+@secured_expose(route="/media-settings.js", methods=["GET"], check_configlock=True)
+@secured_expose(route="/media-settings", check_configlock=True, check_csrf=False)
+async def native_settings(request: Request):
+    body, mime = media_native.render(request.method, request.url.path.endswith(".js"),
+                                     request_params(request).get("payload", "") if request.method == "POST" else "")
+    if body is None:
+        return Response(status_code=404)
+    return Response(body, media_type=mime, headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"})
+
+
+@secured_expose(route="/oauth/login", methods=["GET"], check_for_login=False, check_csrf=False)
+async def oauth_login(request: Request):
+    if not os.getenv("MEDIA_OAUTH_LOGIN_ID"):
+        return Response(status_code=404)
+    state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
+    response = RedirectResponse(media_oauth.login_url(state, verifier), status_code=302)
+    response.set_cookie("__Host-sab-oauth", state + "." + verifier, max_age=300, secure=True,
+                        httponly=True, samesite="lax", path="/")
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@secured_expose(route="/oauth/callback", methods=["GET"], check_for_login=False, check_csrf=False)
+async def oauth_callback(request: Request):
+    state, _, verifier = request.cookies.get("__Host-sab-oauth", "").partition(".")
+    code = request.query_params.get("code")
+    if not (os.getenv("MEDIA_OAUTH_LOGIN_ID") and code and state and verifier
+            and constant_time_equals(state, request.query_params.get("state", ""))
+            and await run_in_threadpool(media_oauth.login_allowed, code, verifier)):
+        return Response(status_code=403)
+    response = base_redirect_response("/")
+    response.delete_cookie("__Host-sab-oauth", path="/", secure=True, httponly=True)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    create_session(request, response)
+    return response
+
+
 # check_csrf=False: logging in is the one state-changing request from a client that has
 # never held a session
 @secured_expose(route="/login", check_for_login=False, check_csrf=False)
@@ -767,6 +814,7 @@ async def login_index(request: Request):
     def render_login_page():
         info = build_header(sabnzbd.WEB_DIR_CONFIG)
         info["error"] = error
+        info["oauth_login"] = bool(os.getenv("MEDIA_OAUTH_LOGIN_ID"))
         response = template_filtered_response(
             file=os.path.join(sabnzbd.WEB_DIR_CONFIG, "login", "main.tmpl"),
             search_list=info,

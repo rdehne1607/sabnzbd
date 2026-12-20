@@ -689,6 +689,12 @@ def process_job(nzo: NzbObject) -> bool:
         # Force error for empty result
         all_ok = all_ok and not empty
 
+        # Unpackers and user scripts finish in the local temporary directory.
+        # Publish only this job's output, even for shared category folders.
+        from sabnzbd import media_store
+        if all_ok and media_store.enabled() and not re_add:
+            workdir_complete = media_store.publish(cfg.complete_dir.get_path(), workdir_complete, newfiles)
+
         # See if we need to start an alternative or remove the duplicates
         sabnzbd.NzbQueue.handle_duplicate_alternatives(nzo, all_ok)
 
@@ -1330,9 +1336,10 @@ def process_nzb_only_download(workdir: str, nzo: NzbObject) -> Optional[list[str
 
 def one_file_or_folder(folder: str) -> str:
     """If the dir only contains one file or folder, join that file/folder onto the path"""
-    if os.path.exists(folder) and os.path.isdir(folder):
+    from sabnzbd import media_store
+    if media_store.isdir(folder):
         try:
-            cont = os.listdir(folder)
+            cont = media_store.listdir(folder)
             if len(cont) == 1:
                 folder = os.path.join(folder, cont[0])
                 folder = one_file_or_folder(folder)
